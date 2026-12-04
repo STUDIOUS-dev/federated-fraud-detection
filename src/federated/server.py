@@ -28,7 +28,8 @@ class _TrackingMixin:
 
     def _init_tracking(self, seed: int = 0, dropout_rate: float = 0.0, clip_norm: float = 0.0,
                        noise_multiplier: float = 0.0, adaptive_attack: str | None = None,
-                       malicious_cids=(), alie_z: float = 1.0):
+                       malicious_cids=(), alie_z: float = 1.0, sampling_rate: float = 0.0,
+                       n_clients: int = 0):
         self.client_metrics_history = {}
         self.participating_clients_history = {}
         self.communication_history = {}
@@ -42,12 +43,22 @@ class _TrackingMixin:
         self._adaptive_attack = adaptive_attack
         self._malicious_cids = set(map(str, malicious_cids))
         self._alie_z = float(alie_z)
+        # Poisson client sampling with the DP-FedAvg estimator (off by default)
+        self._sampling_rate = float(sampling_rate)
+        self._n_clients = int(n_clients)
         # Global model the clients start the next round from (both runners aggregate from it).
         init = getattr(self, "initial_parameters", None)
         self._global = parameters_to_ndarrays(init) if init is not None else None
 
     def select_participants(self, ordered, server_round):
-        """Seeded client dropout over a list ordered by client id. Always keeps >=1 survivor."""
+        """Seeded client dropout over a list ordered by client id. Always keeps >=1 survivor.
+
+        With ``sampling_rate`` q > 0, each client is instead included independently with
+        probability q (Poisson sampling, as assumed by the RDP accountant); the round may be empty.
+        """
+        if self._sampling_rate > 0 and ordered:
+            rng = np.random.default_rng(self._seed * 1000 + server_round + 500_000)
+            return [x for x in ordered if rng.random() < self._sampling_rate]
         if self._dropout_rate <= 0 or not ordered:
             return list(ordered)
         rng = np.random.default_rng(self._seed * 1000 + server_round)
@@ -91,7 +102,7 @@ class _TrackingMixin:
         for proxy, res in results:
             c = self._cid((proxy, res))
             params = ndarrays_to_parameters(pr.unflatten(gflat + deltas[c], g))
-            n = 1 if self._noise_multiplier > 0 else res.num_examples  # DP needs bounded weights
+            n = 1 if self._noise_multiplier > 0 or self._sampling_rate > 0 else res.num_examples  # DP needs bounded weights
             out.append((proxy, FitRes(status=res.status, parameters=params, num_examples=n,
                                       metrics=res.metrics)))
         return out, norms
@@ -104,10 +115,23 @@ class _TrackingMixin:
         if phase_e:
             results, norms = self._phase_e_transform(server_round, results)
             self.update_norm_history[f"round_{server_round}"] = norms
-        agg_params, metrics = super().aggregate_fit(server_round, results, failures)
+        agg_params, metrics = super().aggregate_fit(server_round, results, failures) if results else (None, {})
+        denom = len(results)
+        if self._sampling_rate > 0 and self._global is not None:
+            # DP-FedAvg estimator: sum of clipped updates / expected number of participants (q * n),
+            # so the sensitivity does not depend on how many clients the sample happened to contain.
+            denom = self._sampling_rate * self._n_clients
+            g = self._global
+            if agg_params is None:  # empty sample: the update is pure noise
+                agg_params = ndarrays_to_parameters([a.copy() for a in g]) if self._noise_multiplier > 0 else None
+            else:
+                scale = len(results) / denom
+                agg_params = ndarrays_to_parameters(
+                    [(gi + (a - gi) * scale).astype(np.float32)
+                     for gi, a in zip(g, parameters_to_ndarrays(agg_params))])
         if agg_params is not None and self._noise_multiplier > 0:
             rng = np.random.default_rng(self._seed * 7919 + server_round)
-            std = pr.gaussian_noise_std(self._noise_multiplier, self._clip_norm, len(results))
+            std = pr.gaussian_noise_std(self._noise_multiplier, self._clip_norm, denom)
             noisy = [(a + rng.normal(0.0, std, a.shape)).astype(np.float32)
                      for a in parameters_to_ndarrays(agg_params)]
             agg_params = ndarrays_to_parameters(noisy)
@@ -197,7 +221,13 @@ def get_strategy(cfg, global_test_X, global_test_y, n_features):
         adaptive_attack=attack if attack in pr.ADAPTIVE_ATTACKS and cfg.malicious_set() else None,
         malicious_cids=[banks[i] for i in sorted(cfg.malicious_set()) if i < len(banks)],
         alie_z=float(getattr(cfg, "alie_z", 1.0)),
+        sampling_rate=float(getattr(cfg, "client_sampling_rate", 0.0)),
+        n_clients=int(cfg.clients),
     )
+    if phase_e["sampling_rate"] > 0:
+        if agg != "fedavg" or clip <= 0 or cfg.dropout_rate > 0:
+            raise ValueError("client_sampling_rate needs FedAvg, clip_norm > 0 and no dropout_rate "
+                             "(it implements the DP-FedAvg estimator)")
 
     # Seeded global initialisation (otherwise Flower asks a random client for its weights).
     torch.manual_seed(cfg.seed)

@@ -8,7 +8,13 @@ from src.model import FraudMLP, numpy_to_state, state_to_numpy, predict
 
 
 def _client_index(cid: str) -> int:
+    """Seed offset of a client. Banks map to 0..3 as before; a sub-client "bank_x/NN" (a shard of a
+    bank, used by the DP-at-scale study) gets bank + 7919 * (NN + 1), which cannot collide with the
+    round term (round * 101) of the training seed for fewer than 78 rounds."""
     banks = list(BANK_PROFILES)
+    if "/" in cid:
+        bank, shard = cid.split("/", 1)
+        return (banks.index(bank) if bank in banks else 0) + 7919 * (int(shard) + 1)
     return banks.index(cid) if cid in banks else 0
 
 

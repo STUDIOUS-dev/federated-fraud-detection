@@ -44,7 +44,7 @@ def gaussian_noise_std(noise_multiplier: float, clip_norm: float, n_clients: int
     The sum of clipped updates has L2 sensitivity ``clip_norm`` when one client is added or
     removed; the average divides by the (public) number of participants.
     """
-    return float(noise_multiplier) * float(clip_norm) / max(1, int(n_clients))
+    return float(noise_multiplier) * float(clip_norm) / max(1.0, float(n_clients))
 
 
 def zcdp_epsilon(noise_multiplier: float, rounds: int, delta: float = 1e-5) -> float:
@@ -58,6 +58,35 @@ def zcdp_epsilon(noise_multiplier: float, rounds: int, delta: float = 1e-5) -> f
         return math.inf
     rho = rounds / (2.0 * noise_multiplier ** 2)
     return rho + 2.0 * math.sqrt(rho * math.log(1.0 / delta))
+
+
+def rdp_epsilon(noise_multiplier: float, rounds: int, sampling_rate: float = 1.0, delta: float = 1e-5,
+                orders=tuple(range(2, 257))) -> float:
+    """(epsilon, delta) for ``rounds`` Poisson-subsampled Gaussian mechanisms (RDP accountant).
+
+    Each client is included in a round independently with probability ``sampling_rate`` (q).
+    For integer order a the subsampled Gaussian is (a, e_a)-RDP with
+    e_a = log(sum_k C(a,k) (1-q)^(a-k) q^k exp((k^2 - k) / (2 z^2))) / (a - 1)
+    (Mironov, Talwar & Zhang 2019); for q = 1 this is a / (2 z^2). Rounds compose additively and
+    eps = min_a (rounds * e_a + log(1/delta) / (a - 1)). Returns inf when z == 0.
+    """
+    if noise_multiplier <= 0 or rounds <= 0:
+        return math.inf
+    q, s2 = float(sampling_rate), float(noise_multiplier) ** 2
+    if not 0 < q <= 1:
+        raise ValueError("sampling_rate must be in (0, 1]")
+    best = math.inf
+    for a in orders:
+        if q == 1.0:
+            rdp = a / (2.0 * s2)
+        else:
+            logs = [math.lgamma(a + 1) - math.lgamma(k + 1) - math.lgamma(a - k + 1)
+                    + (a - k) * math.log1p(-q) + k * math.log(q) + (k * k - k) / (2.0 * s2)
+                    for k in range(a + 1)]
+            m = max(logs)
+            rdp = (m + math.log(sum(math.exp(v - m) for v in logs))) / (a - 1)
+        best = min(best, rounds * rdp + math.log(1.0 / delta) / (a - 1))
+    return best
 
 
 # --------------------------------------------------------------------------- adaptive attacks

@@ -46,6 +46,7 @@ class Config:
     dp_noise_multiplier: float = 0.0             # client-level DP: noise std = z * clip_norm / m
     dp_delta: float = 1e-5                       # delta for the reported (epsilon, delta)
     alie_z: float = 1.0                          # ALIE attack strength (std devs from the mean)
+    client_sampling_rate: float = 0.0            # Poisson client sampling for DP-FedAvg (0 = off)
 
     def malicious_set(self) -> set[int]:
         if self.malicious_clients:
@@ -86,6 +87,7 @@ def load_config(config_path: str = "configs/default.yaml") -> Config:
         dp_noise_multiplier=raw["federated"].get("dp_noise_multiplier", 0.0),
         dp_delta=raw["federated"].get("dp_delta", 1e-5),
         alie_z=raw["federated"].get("alie_z", 1.0),
+        client_sampling_rate=raw["federated"].get("client_sampling_rate", 0.0),
         
         global_eval=raw["evaluation"]["global_eval"],
         per_client_eval=raw["evaluation"]["per_client_eval"],
