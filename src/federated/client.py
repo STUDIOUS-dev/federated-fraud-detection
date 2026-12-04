@@ -53,7 +53,6 @@ class FraudClient(fl.client.NumPyClient):
             batch_size=self.cfg.batch_size,
             prox_mu=float(config.get("prox_mu", 0.0)),
             seed=self._train_seed(config),
-            pos_weight=float(getattr(self.cfg, "pos_weight", 0.0)),
         )
 
     def fit(self, parameters, config):

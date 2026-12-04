@@ -1,10 +1,15 @@
 """Client-level DP at scale: does differential privacy become usable with more clients and client sampling?
 
 Phase E found that client-level DP destroys accuracy with 4 banks: the Gaussian noise on the
-average of m clipped updates has std z * C / m, and m = 4 is tiny. Here each bank's training data is
-split into K random shards (e.g. branches), giving n = 4K clients, and the same DP-FedAvg is run for
-n = 4, 20, 100, with full participation and with Poisson client sampling (rate q, which amplifies
-privacy). Every scenario is scored on the shared synthetic reference test pool.
+average of m clipped updates has std z * C / m, and m = 4 is tiny. Here each of the 4 bank profiles
+contributes K clients ("branches": independently generated customer bases of the same size and
+fraud behaviour), giving n = 4K clients, and the same DP-FedAvg is run for n = 4, 20, 100, with full
+participation and with Poisson client sampling (rate q, which amplifies privacy). Every scenario is
+scored on the shared synthetic reference test pool.
+
+Branches rather than shards: splitting the 4 banks' fixed data 25 ways leaves ~640 rows and ~2
+frauds per client, and FedAvg then barely learns even without DP (local Adam steps on 2 frauds are
+mostly noise and cancel in the average), which would confound the privacy comparison.
 
 Separate from the frozen studies: writes only results/study_dp_scale/ and docs/DP_SCALE_RESULTS.md.
 
@@ -28,11 +33,11 @@ from src.experiments.study import SEEDS, _phase_e_fields, load_runs
 
 OUT_DIR = Path("results/study_dp_scale")
 MD_PATH = Path("docs/DP_SCALE_RESULTS.md")
-SIZES = (4, 20, 100)                   # clients = 4 banks x K shards
-CLIP = {4: 0.5, 20: 0.5, 100: 0.25}    # ~ median honest update norm at each size (see the report)
-NOISE = (0.5, 1.0, 2.0, 4.0)
+SIZES = (4, 20, 100)                   # clients = 4 bank profiles x K branches
+CLIP = {4: 0.5, 20: 0.5, 100: 0.5}     # just below the median honest update norm (0.60-0.64 at every size)
+NOISE = (0.5, 1.0, 2.0, 4.0, 8.0)
 ROUNDS = 5
-SAMPLED = {"n": 100, "q": 0.2, "rounds": 25, "noise": (1.0, 2.0, 4.0)}  # same expected client updates as 5 full rounds
+SAMPLED = {"n": 100, "q": 0.2, "rounds": 25, "noise": (1.0, 2.0, 4.0, 8.0)}  # same expected client updates as 5 full rounds
 
 
 def _sc(n, **ov):
@@ -54,21 +59,43 @@ def build_scenarios() -> dict:
     return sc
 
 
-def shard_clients(client_data: dict, shards_per_bank: int, seed: int) -> dict:
-    """Split each bank's training rows into equal random shards "bank_x/NN". Test data is the bank's."""
-    if shards_per_bank == 1:
-        return client_data
+_BRANCHES: dict = {}
+
+
+def branch_clients(cfg, branches_per_bank: int) -> tuple[dict, tuple]:
+    """(client_data, global_test) with ``branches_per_bank`` clients per bank profile.
+
+    Branch 0 of each bank is the bank itself (the data of the 4-client federation); branch j > 0 is a
+    fresh synthetic federation generated with seed ``seed * 1000 + j`` from the same bank profiles
+    (new customers, same size and fraud behaviour). Clients are keyed "bank_x/NN" and are nested:
+    the 20-client federation is a subset of the 100-client one. Features are scaled with the
+    4-client federation's scaler and every client and size is scored on the same reference test pool.
+    Cached per seed (one seed at a time) since generation dominates the cost of a run.
+    """
+    from src.experiments import framework as fw
+    from src.preprocessing import to_xy
+
+    if _BRANCHES.get("seed") != cfg.seed:
+        _BRANCHES.clear()
+        _BRANCHES["seed"] = cfg.seed
+    base, global_test, scaler = fw.build_data(cfg)
     out = {}
-    for b_i, (bank, d) in enumerate(client_data.items()):
-        X, y = d["train"]
-        idx = np.random.default_rng(seed * 31 + b_i).permutation(len(y))
-        for s, part in enumerate(np.array_split(idx, shards_per_bank)):
-            out[f"{bank}/{s:02d}"] = {"train": (X[part], y[part]), "test": d["test"]}
-    return out
+    for j in range(branches_per_bank):
+        if j not in _BRANCHES:
+            if j == 0:
+                _BRANCHES[j] = {b: d["train"] for b, d in base.items()}
+            else:
+                splits = fw._bank_splits(replace(cfg, seed=cfg.seed * 1000 + j))
+                _BRANCHES[j] = {b: to_xy(tr, scaler) for b, (tr, _) in splits.items()}
+                fw._SPLIT_CACHE.clear()
+    for b in base:
+        for j in range(branches_per_bank):
+            out[f"{b}/{j:02d}"] = {"train": _BRANCHES[j][b], "test": base[b]["test"]}
+    return out, global_test
 
 
 def run_one(name: str, spec: dict, seed: int) -> dict:
-    from src.experiments.framework import build_data, run_fl_inprocess, seed_everything
+    from src.experiments.framework import run_fl_inprocess, seed_everything
     from src.federated.privacy_robustness import rdp_epsilon
 
     n = spec["n"]
@@ -76,14 +103,9 @@ def run_one(name: str, spec: dict, seed: int) -> dict:
     for k, v in spec["overrides"].items():
         setattr(cfg, k, v)
     seed_everything(seed)
-    banks, global_test, _ = build_data(cfg)
-    k = n // len(banks)
-    client_data = shard_clients(banks, k, seed)
+    client_data, global_test = branch_clients(cfg, n // 4)
     cfg.clients = len(client_data)
-    # Same number of local steps per client as a whole bank (otherwise small shards barely train
-    # in 5 rounds and the comparison measures under-training, not privacy).
-    cfg.batch_size = max(8, cfg.batch_size // k)
-    cfg.per_client_eval = False  # shards share their bank's test set; the global pool is what is compared
+    cfg.per_client_eval = False  # branches share their bank's test set; the global pool is what is compared
     t0 = time.time()
     hist, strat, _ = run_fl_inprocess(cfg, client_data, global_test)
     row = {
@@ -126,6 +148,7 @@ def main():
         done = {(r["scenario"], r["seed"]) for r in load_runs(runs_path)}
         todo = [(n, s, seed) for n, s in build_scenarios().items()
                 if not args.only or re.search(args.only, n) for seed in args.seeds if (n, seed) not in done]
+        todo.sort(key=lambda j: (j[2], -j[1]["n"]))  # by seed, so workers reuse generated branches
         print(f"{len(todo)} runs to do ({len(done)} already done)", flush=True)
         if args.workers > 1:
             import multiprocessing as mp

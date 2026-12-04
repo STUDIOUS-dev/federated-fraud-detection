@@ -127,19 +127,21 @@ def test_sampling_validation():
 
 
 # ------------------------------------------------------------------ sharding and study
-def test_shard_clients_partitions_each_bank():
-    rng = np.random.default_rng(0)
-    data = {b: {"train": (rng.normal(size=(50, 3)).astype(np.float32), (rng.random(50) < 0.2).astype(np.float32)),
-                "test": ("T", b)} for b in ("bank_a", "bank_b")}
-    out = sds.shard_clients(data, 5, seed=1)
-    assert list(out)[:2] == ["bank_a/00", "bank_a/01"] and len(out) == 10
-    for b in data:
-        parts = [out[f"{b}/{s:02d}"] for s in range(5)]
-        assert sum(len(p["train"][1]) for p in parts) == 50
-        rows = np.concatenate([p["train"][0] for p in parts])
-        assert sorted(map(tuple, rows)) == sorted(map(tuple, data[b]["train"][0]))
-        assert all(p["test"] == ("T", b) for p in parts)
-    assert sds.shard_clients(data, 1, seed=1) is data
+def test_branch_clients_are_nested_and_share_the_test_pool(monkeypatch):
+    from src.experiments import framework as fw
+    cfg = load_config()
+    cfg.n_customers_per_bank = 12
+    cfg.transactions_per_customer = 10
+    sds._BRANCHES.clear()
+    small, gt_small = sds.branch_clients(cfg, 1)
+    big, gt_big = sds.branch_clients(cfg, 3)
+    base, gt, _ = fw.build_data(cfg)
+    assert list(small) == [f"{b}/00" for b in base] and len(big) == 12 and list(big)[:2] == ["bank_a/00", "bank_a/01"]
+    for b in base:
+        assert np.array_equal(big[f"{b}/00"]["train"][0], base[b]["train"][0])  # branch 0 is the bank
+        assert not np.array_equal(big[f"{b}/01"]["train"][0][:5], big[f"{b}/02"]["train"][0][:5])
+        assert big[f"{b}/02"]["test"][0] is not None and np.array_equal(big[f"{b}/02"]["test"][0], base[b]["test"][0])
+    assert np.array_equal(gt_big[0], gt[0]) and np.array_equal(gt_small[1], gt[1])
 
 
 def test_client_index_is_unique_for_shards_and_unchanged_for_banks():
