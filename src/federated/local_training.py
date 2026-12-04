@@ -16,6 +16,7 @@ def train_local(
     initial_state: list[np.ndarray], X: np.ndarray, y: np.ndarray,
     n_features: int, hidden_dim: int, dropout: float, lr: float,
     local_epochs: int, batch_size: int, prox_mu: float = 0.0, seed: int | None = None,
+    pos_weight: float = 0.0,
 ) -> tuple[list[np.ndarray], int]:
     gen = None
     if seed is not None:
@@ -25,7 +26,7 @@ def train_local(
     numpy_to_state(model, initial_state)
     model.train()
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    pos_weight = torch.tensor([class_weight(y)], dtype=torch.float32)
+    pos_weight = torch.tensor([pos_weight if pos_weight > 0 else class_weight(y)], dtype=torch.float32)
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     global_params = [p.detach().clone() for p in model.parameters()]
 
